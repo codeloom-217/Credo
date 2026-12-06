@@ -5,16 +5,17 @@ WORKDIR /app
 
 COPY gradlew .
 COPY gradle/ gradle/
-COPY build.gradle .
-COPY settings.gradle .
+COPY build.gradle settings.gradle ./
 
 RUN chmod +x gradlew
 
+RUN ./gradlew --no-daemon help
+
 COPY src/ src/
 
-RUN ./gradlew clean bootJar
-
-RUN JAR_FILE=$(find build/libs -maxdepth 1 -type f -name "*.jar" ! -name "*-plain.jar" | head -n 1) \
+RUN ./gradlew --no-daemon clean bootJar \
+    && JAR_FILE=$(find build/libs -maxdepth 1 -type f -name "*.jar" ! -name "*-plain.jar" | head -n 1) \
+    && test -n "$JAR_FILE" \
     && cp "$JAR_FILE" app.jar
 
 
@@ -22,10 +23,9 @@ FROM eclipse-temurin:21-jre
 
 WORKDIR /app
 
-COPY --from=build /app/app.jar app.jar
+RUN useradd --system --uid 1001 --create-home appuser
 
-RUN useradd --system --uid 1001 appuser \
-    && chown -R appuser:appuser /app
+COPY --from=build --chown=appuser:appuser /app/app.jar app.jar
 
 USER appuser
 
