@@ -6,6 +6,24 @@ import numpy as np
 def extract_features(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
 
+    required_columns = [
+        "customer_id",
+        "transaction_date",
+        "amount",
+        "balance",
+        "transaction_type"
+    ]
+
+    missing_columns = [
+        column for column in required_columns
+        if column not in df.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Missing required transaction columns: {missing_columns}"
+        )
+
     df["transaction_date"] = pd.to_datetime(
         df["transaction_date"],
         errors="coerce"
@@ -21,6 +39,8 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
         errors="coerce"
     )
 
+    df = df.replace([np.inf, -np.inf], np.nan)
+
     df = df.dropna(
         subset=[
             "customer_id",
@@ -28,6 +48,27 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
             "amount",
             "balance"
         ]
+    )
+
+    df["transaction_type"] = (
+        df["transaction_type"]
+        .astype("string")
+        .str.strip()
+        .str.upper()
+    )
+
+    df["transaction_type"] = df["transaction_type"].fillna("UNKNOWN")
+
+    if "transaction_mode" not in df.columns:
+        df["transaction_mode"] = "UNKNOWN"
+
+    df["transaction_mode"] = (
+        df["transaction_mode"]
+        .astype("string")
+        .str.strip()
+        .str.upper()
+        .replace("", "UNKNOWN")
+        .fillna("UNKNOWN")
     )
 
     df["credit_amount"] = np.where(
@@ -46,14 +87,32 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
         df["transaction_date"].dt.to_period("M")
     )
 
-    features = df.groupby("customer_id").agg(
+    grouped = df.groupby("customer_id")
+
+    features = grouped.agg(
         total_income=("credit_amount", "sum"),
-        average_income=("credit_amount", "mean"),
-        income_transaction_count=("credit_amount", lambda x: (x > 0).sum()),
+
+        average_income=(
+            "credit_amount",
+            lambda x: x[x > 0].mean()
+        ),
+
+        income_transaction_count=(
+            "credit_amount",
+            lambda x: (x > 0).sum()
+        ),
 
         total_expense=("debit_amount", "sum"),
-        average_expense=("debit_amount", "mean"),
-        expense_transaction_count=("debit_amount", lambda x: (x > 0).sum()),
+
+        average_expense=(
+            "debit_amount",
+            lambda x: x[x > 0].mean()
+        ),
+
+        expense_transaction_count=(
+            "debit_amount",
+            lambda x: (x > 0).sum()
+        ),
 
         average_balance=("balance", "mean"),
         minimum_balance=("balance", "min"),
@@ -61,11 +120,22 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
 
         transaction_count=("amount", "count"),
 
-        income_volatility=("credit_amount", "std"),
-        expense_volatility=("debit_amount", "std"),
+        income_volatility=(
+            "credit_amount",
+            lambda x: x[x > 0].std()
+        ),
+
+        expense_volatility=(
+            "debit_amount",
+            lambda x: x[x > 0].std()
+        ),
 
         mode_diversity=("transaction_mode", "nunique"),
-        transaction_type_diversity=("transaction_type", "nunique"),
+
+        transaction_type_diversity=(
+            "transaction_type",
+            "nunique"
+        )
     ).reset_index()
 
     monthly_activity = (
