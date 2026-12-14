@@ -34,7 +34,7 @@ class CredoScoringModel:
             )
 
         self.model = saved_data["model"]
-        self.threshold = 0.51
+        self.threshold = float(saved_data["threshold"])
         self.model_features = saved_data["model_features"]
 
         if not hasattr(self.model, "predict_proba"):
