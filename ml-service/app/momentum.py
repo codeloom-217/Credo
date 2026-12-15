@@ -118,7 +118,9 @@ def calculate_momentum(transactions: pd.DataFrame) -> dict:
 
         return {
             "savings_rate": savings_rate,
-            "income_consistency": income_consistency
+            "income_consistency": income_consistency,
+            "average_monthly_income": income_mean,
+            "average_monthly_expense": period["expense"].mean()
         }
 
     previous_metrics = calculate_indicators(previous)
@@ -143,15 +145,38 @@ def calculate_momentum(transactions: pd.DataFrame) -> dict:
         recent_metrics["income_consistency"]
         - previous_metrics["income_consistency"]
     )
+    previous_income = previous_metrics["average_monthly_income"]
+    recent_income = recent_metrics["average_monthly_income"]
+
+    previous_expense = previous_metrics["average_monthly_expense"]
+    recent_expense = recent_metrics["average_monthly_expense"]
+
+    if previous_income <= 0 or previous_expense <= 0:
+            return insufficient_data
+
+    income_trend = (
+            (recent_income - previous_income) / previous_income
+        )
+
+    expense_trend = (
+            (previous_expense - recent_expense) / previous_expense
+        )
+
+    income_trend = np.clip(income_trend, -1, 1)
+    expense_trend = np.clip(expense_trend, -1, 1)    
 
     weights = {
-        "savings_rate": 0.70,
-        "income_consistency": 0.30
+    "savings_rate": 0.50,
+    "income_consistency": 0.20,
+    "income_trend": 0.15,
+    "expense_trend": 0.15
     }
 
     momentum_index = (
         savings_rate_change * weights["savings_rate"]
-        + income_consistency_change * weights["income_consistency"]
+    + income_consistency_change * weights["income_consistency"]
+    + income_trend * weights["income_trend"]
+    + expense_trend * weights["expense_trend"]
     )
 
     momentum_change_percent = round(
