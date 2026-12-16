@@ -7,22 +7,28 @@ def explain_score(features, credo_score, risk_band):
     average_balance = features["average_balance"]
 
     if savings_rate >= 0.15:
-        reasons.append("Positive savings rate")
+        reasons.append(
+            f"Positive savings rate of {savings_rate:.1%}"
+        )
     else:
-        reasons.append("Low or negative savings rate")
+        reasons.append(
+            f"Low or negative savings rate of {savings_rate:.1%}"
+        )
 
     if expense_ratio <= 0.80:
-        reasons.append("Expenses are relatively low compared with income")
+        reasons.append(
+            f"Expenses account for {expense_ratio:.1%} of total income"
+        )
     else:
-        reasons.append("Expenses are high compared with income")
+        reasons.append(
+            f"Expenses account for {expense_ratio:.1%} of total income, indicating a high expense burden"
+        )
 
     if average_balance >= 5000:
-        reasons.append("Average balance meets the prototype threshold")
+        reasons.append(
+            f"Average balance is ₹{average_balance:,.2f}, meeting the prototype threshold"
+        )
     else:
-        reasons.append("Average balance is below the prototype threshold")
-
-    return {
-        "credo_score": int(credo_score),
-        "risk_band": risk_band,
-        "reasons": reasons
-    }
+        reasons.append(
+            f"Average balance is ₹{average_balance:,.2f}, below the prototype threshold"
+        )
