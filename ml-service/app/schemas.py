@@ -1,4 +1,4 @@
-
+from enum import Enum
 from pydantic import BaseModel, Field
 from typing import List, Optional
 
@@ -12,10 +12,22 @@ class Transaction(BaseModel):
     transaction_mode: str
     narration: str
 
+class BorrowerCategory(str, Enum):
+    GIG_WORKER = "GIG_WORKER"
+    SALARIED = "SALARIED"
+    SELF_EMPLOYED = "SELF_EMPLOYED"
+    SMALL_BUSINESS_OWNER = "SMALL_BUSINESS_OWNER" 
 
 class ScoreRequest(BaseModel):
     transactions: List[Transaction] = Field(min_length=1)
 
+class FinancialAssessment(BaseModel):
+    total_income: float = Field(ge=0)
+    total_expense: float = Field(ge=0)
+    average_balance: float
+    savings_rate: float
+    expense_to_income_ratio: float = Field(ge=0)
+    income_consistency: Optional[float] = None
 
 class CustomerScore(BaseModel):
     customer_id: str
@@ -25,8 +37,13 @@ class CustomerScore(BaseModel):
     predicted_probability: float = Field(ge=0, le=1)
     momentum: str
     momentum_change_percent: Optional[float] = None
+    borrower_category: Optional[BorrowerCategory] = None
 
 
 class ScoreResponse(BaseModel):
     status: str
     results: List[CustomerScore]
+    borrower_category: Optional[BorrowerCategory] = None
+    transactions: List[Transaction] = Field(min_length=1)
+
+   
