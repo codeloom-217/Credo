@@ -8,6 +8,7 @@ from app.schemas import ScoreRequest
 from app.features import extract_features
 from app.scoring import CredoScoringModel
 from app.momentum import calculate_momentum
+from app.explain import explain_score
 
 
 app = FastAPI(
@@ -73,7 +74,32 @@ def score(request: ScoreRequest):
                 customer_transactions
             )
 
+            customer_features = features[
+                features["customer_id"] == customer_id
+            ].iloc[0]
+
+            explanation = explain_score(
+                customer_features,
+                result["credo_score"],
+                result["risk_band"]
+            )
+
             result.update(momentum_result)
+
+            result["borrower_category"] = request.borrower_category
+
+            result["financial_assessment"] = {
+                "total_income": float(customer_features["total_income"]),
+                "total_expense": float(customer_features["total_expense"]),
+                "average_balance": float(customer_features["average_balance"]),
+                "savings_rate": float(customer_features["savings_rate"]),
+                "expense_to_income_ratio": float(
+                    customer_features["expense_to_income_ratio"]
+                ),
+                "income_consistency": None
+            }
+
+            result["reasons"] = explanation["reasons"]
 
         return {
             "status": "success",
