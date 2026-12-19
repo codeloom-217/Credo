@@ -10,6 +10,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split, RandomizedSearchCV
 from sklearn.metrics import (
     accuracy_score,
+    balanced_accuracy_score,
     classification_report,
     confusion_matrix,
     ConfusionMatrixDisplay,
@@ -37,11 +38,6 @@ RESULTS_DIR = os.path.join(BASE_DIR, "results")
 os.makedirs(MODEL_DIR, exist_ok=True)
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
-
-# --------------------------------------------------
-# 2. LOAD TRANSACTION DATA
-# --------------------------------------------------
-
 df = pd.read_csv(DATA_PATH)
 
 print("Transaction rows:", len(df))
@@ -49,11 +45,6 @@ print("Transaction rows:", len(df))
 features = extract_features(df)
 
 print("Customers:", len(features))
-
-
-# --------------------------------------------------
-# 3. SELECT MODEL FEATURES
-# --------------------------------------------------
 
 model_features = [
     "total_income",
@@ -76,13 +67,6 @@ X = features[model_features].copy()
 
 X = X.replace([np.inf, -np.inf], np.nan)
 X = X.fillna(X.median())
-
-
-# --------------------------------------------------
-# 4. GENERATE SYNTHETIC OUTCOMES
-# --------------------------------------------------
-# These are simulated labels, not actual loan
-# repayment records.
 
 rng = np.random.default_rng(42)
 
@@ -259,6 +243,15 @@ accuracy = accuracy_score(y_test, predictions)
 
 print("\nTesting Accuracy:", round(accuracy, 4))
 print(f"Testing Accuracy Percentage: {accuracy * 100:.2f}%")
+balanced_accuracy = balanced_accuracy_score(
+    y_test,
+    predictions
+)
+
+print(
+    "Testing Balanced Accuracy:",
+    round(balanced_accuracy, 4)
+)
 
 print("\nClassification Report:")
 
@@ -343,7 +336,8 @@ joblib.dump(
     {
         "model": model,
         "threshold": best_threshold,
-        "model_features": model_features
+        "model_features": model_features,
+        "label_source": "synthetic"
     },
     model_path
 )
