@@ -1,4 +1,4 @@
-
+import json
 import os
 import joblib
 import numpy as np
@@ -6,11 +6,29 @@ import pandas as pd
 
 
 class CredoScoringModel:
+    
     def __init__(self):
-        model_path = os.path.join(
+        models_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "models",
-            "credo_model.pkl"
+            "models"
+        )
+
+        active_model_path = os.path.join(
+            models_dir,
+            "active_model.json"
+        )
+
+        if not os.path.exists(active_model_path):
+            raise FileNotFoundError(
+                f"Active model configuration not found: {active_model_path}"
+            )
+
+        with open(active_model_path, "r", encoding="utf-8") as file:
+            active_config = json.load(file)
+
+        model_path = os.path.join(
+            models_dir,
+            active_config["model_path"]
         )
 
         if not os.path.exists(model_path):
@@ -36,6 +54,24 @@ class CredoScoringModel:
         self.model = saved_data["model"]
         self.threshold = float(saved_data["threshold"])
         self.model_features = saved_data["model_features"]
+        self.model_version = active_config["active_version"]
+        metadata_path = os.path.join(
+            models_dir,
+            active_config["metadata_path"]
+        )
+
+        if not os.path.exists(metadata_path):
+            raise FileNotFoundError(
+                f"Model metadata not found: {metadata_path}"
+            )
+
+        with open(metadata_path, "r", encoding="utf-8") as file:
+            self.metadata = json.load(file)
+
+        if self.metadata["model_version"] != self.model_version:
+            raise ValueError("Active model version does not match metadata.")
+
+                      
 
         if not hasattr(self.model, "predict_proba"):
             raise TypeError(
