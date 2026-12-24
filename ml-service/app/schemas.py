@@ -19,6 +19,7 @@ class BorrowerCategory(str, Enum):
     SMALL_BUSINESS_OWNER = "SMALL_BUSINESS_OWNER" 
 
 class ScoreRequest(BaseModel):
+    borrower_category: Optional[BorrowerCategory] = None
     transactions: List[Transaction] = Field(min_length=1)
 
 class FinancialAssessment(BaseModel):
@@ -38,12 +39,12 @@ class CustomerScore(BaseModel):
     momentum: str
     momentum_change_percent: Optional[float] = None
     borrower_category: Optional[BorrowerCategory] = None
+    financial_assessment: Optional[FinancialAssessment] = None
+    reasons: List[str] = Field(default_factory=list)
 
 
 class ScoreResponse(BaseModel):
     status: str
-    results: List[CustomerScore]
-    borrower_category: Optional[BorrowerCategory] = None
-    transactions: List[Transaction] = Field(min_length=1)
+    results: List[CustomerScore] 
 
    
