@@ -1,52 +1,51 @@
 
-import os
+import json
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
 import joblib
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split, RandomizedSearchCV
+from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
     balanced_accuracy_score,
+    brier_score_loss,
     classification_report,
     confusion_matrix,
     ConfusionMatrixDisplay,
+    f1_score,
+    precision_score,
+    recall_score,
     roc_auc_score,
-    roc_curve
+    roc_curve,
 )
-
-
-
-BASE_DIR = os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__))
+from sklearn.model_selection import (
+    RandomizedSearchCV,
+    StratifiedKFold,
+    train_test_split,
 )
+from sklearn.pipeline import Pipeline
 
-sys.path.insert(0, BASE_DIR)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BASE_DIR))
 
 from app.features import extract_features
 
-DATA_PATH = os.path.join(
-    BASE_DIR, "data", "gigworker-transaction-data.csv"
-)
 
-MODEL_DIR = os.path.join(BASE_DIR, "models")
-RESULTS_DIR = os.path.join(BASE_DIR, "results")
+DATA_PATH = BASE_DIR / "data" / "gigworker-transaction-data.csv"
+MODELS_DIR = BASE_DIR / "models"
+ACTIVE_CONFIG_PATH = MODELS_DIR / "active_model.json"
 
-os.makedirs(MODEL_DIR, exist_ok=True)
-os.makedirs(RESULTS_DIR, exist_ok=True)
-
-df = pd.read_csv(DATA_PATH)
-
-print("Transaction rows:", len(df))
-
-features = extract_features(df)
-
-print("Customers:", len(features))
-
-model_features = [
+MODEL_FEATURES = [
     "total_income",
     "average_income",
     "income_transaction_count",
@@ -60,299 +59,642 @@ model_features = [
     "income_volatility",
     "expense_volatility",
     "expense_to_income_ratio",
-    "savings_rate"
+    "savings_rate",
 ]
 
-X = features[model_features].copy()
+RANDOM_STATE = 42
+TEST_SIZE = 0.20
+VALIDATION_SIZE = 0.50
+THRESHOLD = 0.50
 
-X = X.replace([np.inf, -np.inf], np.nan)
-X = X.fillna(X.median())
 
-rng = np.random.default_rng(42)
+def get_next_version(active_version):
+    if not active_version.startswith("v"):
+        raise ValueError("Invalid active model version.")
 
-# Savings behavior: map approximately to 0-1
-savings_signal = (
-    X["savings_rate"].clip(-1, 1) + 1
-) / 2
+    try:
+        version_number = int(active_version[1:])
+    except ValueError as exc:
+        raise ValueError("Invalid active model version.") from exc
 
-# Lower expense burden produces a higher signal
-expense_signal = 1 - (
-    X["expense_to_income_ratio"].clip(0, 2) / 2
-)
+    return f"v{version_number + 1}"
 
-# Balance compared with approximate monthly income
-monthly_income = X["total_income"] / 6
 
-balance_coverage = (
-    X["average_balance"]
-    / monthly_income.replace(0, np.nan)
-).replace([np.inf, -np.inf], np.nan).fillna(0)
+def load_active_config():
+    if not ACTIVE_CONFIG_PATH.exists():
+        raise FileNotFoundError(
+            f"Active model configuration not found: {ACTIVE_CONFIG_PATH}"
+        )
 
-balance_signal = balance_coverage.clip(0, 2) / 2
+    with open(ACTIVE_CONFIG_PATH, "r", encoding="utf-8") as file:
+        config = json.load(file)
 
-# Lower relative income volatility produces
-# a higher stability signal
-relative_volatility = (
-    X["income_volatility"]
-    / X["average_income"].replace(0, np.nan)
-).replace([np.inf, -np.inf], np.nan).fillna(0)
+    required_fields = {
+        "active_version",
+        "model_path",
+        "metadata_path",
+    }
 
-stability_signal = 1 / (
-    1 + relative_volatility.clip(0, 100)
-)
+    if not required_fields.issubset(config):
+        raise ValueError("Active model configuration is incomplete.")
 
-# Combine the four behavior signals
-behavior_score = (
-    0.35 * savings_signal
-    + 0.25 * expense_signal
-    + 0.25 * balance_signal
-    + 0.15 * stability_signal
-)
+    return config
 
-y = (behavior_score >= 0.50).astype(int)
-y.name = "synthetic_outcome"
 
-noise_mask = rng.random(len(y)) < 0.10
-y.loc[noise_mask] = 1 - y.loc[noise_mask]
+def generate_synthetic_labels(features):
+    """
+    Generate proxy labels using the existing synthetic behavior formula.
 
-print("\nSynthetic Outcome Distribution:")
-print(y.value_counts().sort_index())
+    These labels do not represent actual loan repayment or default outcomes.
+    """
 
-print("\nClass proportions:")
-print(y.value_counts(normalize=True).sort_index())
+    savings_rate = features["savings_rate"].replace(
+        [np.inf, -np.inf], np.nan
+    ).fillna(-1)
 
-if y.nunique() != 2:
-    raise ValueError(
-        "Both synthetic outcome classes are required."
+    expense_ratio = features["expense_to_income_ratio"].replace(
+        [np.inf, -np.inf], np.nan
+    ).fillna(2)
+
+    savings_signal = (savings_rate.clip(-1, 1) + 1) / 2
+
+    expense_signal = 1 - (
+        expense_ratio.clip(0, 2) / 2
     )
 
-if y.value_counts().min() < 5:
-    raise ValueError(
-        "Too few customers in one class for reliable "
-        "stratified splitting and cross-validation."
+    monthly_income = features["total_income"] / 6
+
+    balance_coverage = (
+        features["average_balance"]
+        / monthly_income.replace(0, np.nan)
     )
 
-X_train, X_temp, y_train, y_temp = train_test_split(
-    X,
-    y,
-    test_size=0.20,
-    random_state=42,
-    stratify=y
-)
+    balance_coverage = (
+        balance_coverage.clip(0, 2) / 2
+    ).fillna(0)
 
-X_val, X_test, y_val, y_test = train_test_split(
-    X_temp,
-    y_temp,
-    test_size=0.50,
-    random_state=42,
-    stratify=y_temp
-)
+    relative_volatility = (
+        features["income_volatility"]
+        / features["average_income"].replace(0, np.nan)
+    )
 
-print("\nTraining customers:", len(X_train))
-print("Validation customers:", len(X_val))
-print("Testing customers:", len(X_test))
+    relative_volatility = (
+        relative_volatility.replace(
+            [np.inf, -np.inf], np.nan
+        ).fillna(100)
+    )
 
+    stability_signal = 1 / (
+        1 + relative_volatility.clip(0, 100)
+    )
 
-rf = RandomForestClassifier(
-    random_state=42,
-    n_jobs=1
-)
+    behavior_score = (
+        0.35 * savings_signal
+        + 0.25 * expense_signal
+        + 0.25 * balance_coverage
+        + 0.15 * stability_signal
+    )
 
-parameter_grid = {
-    "n_estimators": [200, 300, 400, 500],
-    "max_depth": [4, 6, 8, 12, None],
-    "min_samples_split": [2, 5, 10, 20],
-    "min_samples_leaf": [2, 5, 10, 20],
-    "max_features": ["sqrt", 0.8, 1.0],
-    "class_weight": [None, "balanced"]
-}
+    labels = (behavior_score >= 0.50).astype(int).to_numpy(copy=True)
 
-search = RandomizedSearchCV(
-    estimator=rf,
-    param_distributions=parameter_grid,
-    n_iter=40,
-    scoring="accuracy",
-    cv=5,
-    random_state=42,
-    n_jobs=-1,
-    refit=True
-)
+    rng = np.random.default_rng(RANDOM_STATE)
+    noise_mask = rng.random(len(labels)) < 0.10
 
-print("\nSearching for the best Random Forest model...")
+    labels[noise_mask] = 1 - labels[noise_mask]
 
-search.fit(X_train, y_train)
-
-model = search.best_estimator_
-
-print("\nBest parameters:")
-print(search.best_params_)
-
-print(
-    "Best cross-validation accuracy:",
-    round(search.best_score_, 4)
-)
+    return pd.Series(labels, index=features.index, name="target")
 
 
-train_predictions = model.predict(X_train)
+def evaluate_model(model, X, y, threshold):
+    probabilities = model.predict_proba(X)[:, 1]
+    predictions = (probabilities >= threshold).astype(int)
 
-train_accuracy = accuracy_score(
-    y_train,
-    train_predictions
-)
+    return {
+        "accuracy": float(accuracy_score(y, predictions)),
+        "balanced_accuracy": float(
+            balanced_accuracy_score(y, predictions)
+        ),
+        "precision": float(
+            precision_score(y, predictions, zero_division=0)
+        ),
+        "recall": float(
+            recall_score(y, predictions, zero_division=0)
+        ),
+        "f1_score": float(
+            f1_score(y, predictions, zero_division=0)
+        ),
+        "roc_auc": float(
+            roc_auc_score(y, probabilities)
+        ),
+        "average_precision": float(
+            average_precision_score(y, probabilities)
+        ),
+        "brier_score": float(
+            brier_score_loss(y, probabilities)
+        ),
+    }
 
-print(
-    "\nTraining Accuracy:",
-    round(train_accuracy, 4)
-)
+def plot_reliability_diagram(y_true, probability_sets, output_path):
+    plt.figure()
+
+    for label, probabilities in probability_sets.items():
+        observed_rate, predicted_probability = calibration_curve(
+            y_true,
+            probabilities,
+            n_bins=10,
+            strategy="quantile"
+        )
+
+        plt.plot(
+            predicted_probability,
+            observed_rate,
+            marker="o",
+            label=label
+        )
+
+    plt.plot(
+        [0, 1],
+        [0, 1],
+        linestyle="--",
+        label="Perfect calibration"
+    )
+
+    plt.xlabel("Mean predicted probability")
+    plt.ylabel("Observed positive rate")
+    plt.title("Probability Reliability Diagram")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=300)
+    plt.close()
 
 
-val_probabilities = model.predict_proba(X_val)[:, 1]
+def main():
+    print("Loading transaction dataset...")
 
-best_threshold = 0.50
-best_val_accuracy = -1
+    if not DATA_PATH.exists():
+        raise FileNotFoundError(
+            f"Dataset not found: {DATA_PATH}"
+        )
 
-for threshold in np.arange(0.30, 0.71, 0.01):
+    transactions = pd.read_csv(DATA_PATH)
 
-    val_predictions = (
-        val_probabilities >= threshold
+    if transactions.empty:
+        raise ValueError("Transaction dataset is empty.")
+
+    print("Extracting customer features...")
+
+    features = extract_features(transactions)
+
+    if features.empty:
+        raise ValueError("Feature extraction returned no records.")
+
+    missing_features = [
+        feature
+        for feature in MODEL_FEATURES
+        if feature not in features.columns
+    ]
+
+    if missing_features:
+        raise ValueError(
+            f"Missing model features: {missing_features}"
+        )
+
+    X = features[MODEL_FEATURES].copy()
+
+    for column in X.columns:
+        X[column] = pd.to_numeric(
+            X[column],
+            errors="coerce"
+        )
+
+    X = X.replace([np.inf, -np.inf], np.nan)
+
+    if X.isna().all().any():
+        raise ValueError(
+            "At least one model feature contains no usable values."
+        )
+
+    print("Generating synthetic proxy labels...")
+
+    y = generate_synthetic_labels(features)
+
+    class_counts = y.value_counts()
+
+    if len(class_counts) != 2:
+        raise ValueError(
+            "Training requires both target classes."
+        )
+
+    if class_counts.min() < 5:
+        raise ValueError(
+            "Not enough samples in the minority class for 5-fold CV."
+        )
+
+    print("\nTarget distribution:")
+    print(class_counts)
+
+    print("\nSplitting dataset...")
+
+    X_train, X_temp, y_train, y_temp = train_test_split(
+        X,
+        y,
+        test_size=TEST_SIZE,
+        stratify=y,
+        random_state=RANDOM_STATE,
+    )
+
+    X_validation, X_test, y_validation, y_test = train_test_split(
+        X_temp,
+        y_temp,
+        test_size=VALIDATION_SIZE,
+        stratify=y_temp,
+        random_state=RANDOM_STATE,
+    )
+
+    print(f"Training records: {len(X_train)}")
+    print(f"Validation records: {len(X_validation)}")
+    print(f"Test records: {len(X_test)}")
+
+    print("\nBuilding preprocessing and model pipeline...")
+
+    pipeline = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+            (
+                "model",
+                RandomForestClassifier(
+                    random_state=RANDOM_STATE,
+                    n_jobs=1,
+                ),
+            ),
+        ]
+    )
+
+    parameter_grid = {
+        "model__n_estimators": [200, 300, 400, 500],
+        "model__max_depth": [4, 6, 8, 12, None],
+        "model__min_samples_split": [2, 5, 10, 20],
+        "model__min_samples_leaf": [2, 5, 10, 20],
+        "model__max_features": ["sqrt", 0.8, 1.0],
+        "model__class_weight": [None, "balanced"],
+    }
+
+    cross_validation = StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=RANDOM_STATE,
+    )
+
+    search = RandomizedSearchCV(
+        estimator=pipeline,
+        param_distributions=parameter_grid,
+        n_iter=40,
+        scoring="roc_auc",
+        cv=cross_validation,
+        random_state=RANDOM_STATE,
+        n_jobs=-1,
+        refit=True,
+        verbose=1,
+    )
+
+    print("\nTraining model...")
+
+    search.fit(X_train, y_train)
+
+    best_model = search.best_estimator_
+
+    print("\nBest parameters:")
+    print(search.best_params_)
+
+    print(
+        "\nBest cross-validation ROC-AUC:",
+        round(search.best_score_, 4),
+    )
+
+
+    print("\nEvaluating probability calibration...")
+
+    calibration_cv = StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=RANDOM_STATE
+    )
+
+    calibrated_models = {}
+
+    for method in ["sigmoid", "isotonic"]:
+        print(f"\nTraining {method} calibration...")
+
+        calibrated_model = CalibratedClassifierCV(
+            estimator=best_model,
+            method=method,
+            cv=calibration_cv,
+            ensemble=True
+        )
+
+        calibrated_model.fit(X_train, y_train)
+
+        calibrated_models[method] = calibrated_model
+
+    print("\nComparing models on validation data...")
+
+    validation_comparison = {
+        "uncalibrated": evaluate_model(
+            best_model,
+            X_validation,
+            y_validation,
+            THRESHOLD
+        )
+    }
+
+    for method, calibrated_model in calibrated_models.items():
+        validation_comparison[method] = evaluate_model(
+            calibrated_model,
+            X_validation,
+            y_validation,
+            THRESHOLD
+        )
+
+    print("\nValidation comparison:")
+    print(json.dumps(validation_comparison, indent=4))
+
+    selected_method = min(
+        validation_comparison,
+        key=lambda method: validation_comparison[method]["brier_score"]
+    )
+
+    if selected_method == "uncalibrated":
+        selected_model = best_model
+    else:
+        selected_model = calibrated_models[selected_method]
+
+    print(f"\nSelected calibration method: {selected_method}")
+
+    print("\nEvaluating selected model on training data...")
+
+    train_metrics = evaluate_model(
+        selected_model,
+        X_train,
+        y_train,
+        THRESHOLD
+    )
+
+    print("\nEvaluating selected model on validation data...")
+
+    validation_metrics = validation_comparison[selected_method]
+
+    print("\nFinal test evaluation...")
+
+    uncalibrated_test_metrics = evaluate_model(
+        best_model,
+        X_test,
+        y_test,
+        THRESHOLD
+    )
+
+    test_metrics = evaluate_model(
+        selected_model,
+        X_test,
+        y_test,
+        THRESHOLD
+    )
+
+    test_comparison = {
+        "uncalibrated": uncalibrated_test_metrics
+    }
+
+    if selected_method != "uncalibrated":
+        test_comparison["selected_calibrated"] = test_metrics
+
+    print("\nTraining metrics:")
+    print(json.dumps(train_metrics, indent=4))
+
+    print("\nValidation metrics:")
+    print(json.dumps(validation_metrics, indent=4))
+
+    print("\nTest comparison:")
+    print(json.dumps(test_comparison, indent=4))
+
+    test_probabilities = selected_model.predict_proba(X_test)[:, 1]
+
+    test_predictions = (
+        test_probabilities >= THRESHOLD
     ).astype(int)
 
-    current_accuracy = accuracy_score(
-        y_val,
-        val_predictions
+    print("\nTest classification report:")
+    print(
+        classification_report(
+            y_test,
+            test_predictions,
+            zero_division=0
+        )
     )
 
-    if current_accuracy > best_val_accuracy:
-        best_val_accuracy = current_accuracy
-        best_threshold = threshold
+    print("\nTest confusion matrix:")
+    print(confusion_matrix(y_test, test_predictions))
 
-print("\nSelected threshold:", round(best_threshold, 2))
+    print("\nPreparing model version...")
 
-print(
-    "Validation Accuracy:",
-    round(best_val_accuracy, 4)
-)
+    active_config = load_active_config()
 
-probabilities = model.predict_proba(X_test)[:, 1]
+    new_version = get_next_version(
+        active_config["active_version"]
+    )
 
-predictions = (
-    probabilities >= best_threshold
-).astype(int)
+    version_number = new_version[1:]
 
-accuracy = accuracy_score(y_test, predictions)
+    version_model_path = (
+        MODELS_DIR
+        / "versions"
+        / f"credo_model_{new_version}.pkl"
+    )
 
-print("\nTesting Accuracy:", round(accuracy, 4))
-print(f"Testing Accuracy Percentage: {accuracy * 100:.2f}%")
-balanced_accuracy = balanced_accuracy_score(
-    y_test,
-    predictions
-)
+    version_metadata_path = (
+        MODELS_DIR
+        / "metadata"
+        / f"{new_version}.json"
+    )
 
-print(
-    "Testing Balanced Accuracy:",
-    round(balanced_accuracy, 4)
-)
+    if version_model_path.exists():
+        raise FileExistsError(
+            f"Model version already exists: {version_model_path}"
+        )
 
-print("\nClassification Report:")
+    if version_metadata_path.exists():
+        raise FileExistsError(
+            f"Metadata version already exists: {version_metadata_path}"
+        )
 
-print(
-    classification_report(
+    version_model_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    version_metadata_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    results_dir = BASE_DIR / "results" / new_version
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    model_artifact = {
+    "model": selected_model,
+    "threshold": THRESHOLD,
+    "model_features": MODEL_FEATURES,
+    "label_source": "synthetic",
+    "calibration_method": selected_method
+}
+
+    print("\nSaving versioned model...")
+
+    joblib.dump(
+        model_artifact,
+        version_model_path,
+    )
+
+    best_rf = best_model.named_steps["model"]
+
+    metadata = {
+        "model_version": new_version,
+        "model_type": "RandomForestClassifier",
+        "threshold": THRESHOLD,
+        "model_features": MODEL_FEATURES,
+        "hyperparameters": best_rf.get_params(),
+        "label_source": "synthetic",
+        "label_definition": (
+            "Proxy labels generated from savings, expense, "
+            "balance coverage and income stability signals, "
+            "with 10 percent random label noise."
+        ),
+        "training_dataset": "gigworker-transaction-data.csv",
+        "training_records": int(len(X_train)),
+        "validation_records": int(len(X_validation)),
+        "test_records": int(len(X_test)),
+        "best_cross_validation_roc_auc": float(
+            search.best_score_
+        ),
+        "metrics": {
+            "training": train_metrics,
+            "validation": validation_metrics,
+            "test": test_metrics,
+        },
+        "calibration": {
+    "selected_method": selected_method,
+    "methods_evaluated": [
+        "uncalibrated",
+        "sigmoid",
+        "isotonic"
+    ],
+    "selection_metric": "validation_brier_score",
+    "validation_comparison": validation_comparison,
+    "test_comparison": test_comparison,
+    "fitting_strategy": (
+        "Five-fold cross-validation using training data only."
+    )
+},
+        "limitations": [
+            "Training labels are synthetic proxy labels.",
+            "Metrics do not measure actual loan repayment or default prediction.",
+            "Independent validation on real borrower repayment outcomes is required.",
+            "The model has not been established as production-ready for lending decisions.",
+        ],
+        "metadata_created_at": datetime.now(
+            timezone.utc
+        ).isoformat(),
+    }
+
+    with open(
+        version_metadata_path,
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(metadata, file, indent=4)
+
+    print("\nSaving evaluation plots...")
+
+    ConfusionMatrixDisplay.from_predictions(
         y_test,
-        predictions,
-        labels=[0, 1],
-        zero_division=0
+        test_predictions,
     )
-)
+
+    plt.title(f"Confusion Matrix - {new_version}")
+    plt.tight_layout()
+    plt.savefig(
+        results_dir / "confusion_matrix.png",
+        dpi=300,
+    )
+    plt.close()
+
+    false_positive_rate, true_positive_rate, _ = roc_curve(
+        y_test,
+        test_probabilities,
+    )
+
+    plt.figure()
+    plt.plot(
+        false_positive_rate,
+        true_positive_rate,
+        label=f"ROC-AUC = {test_metrics['roc_auc']:.4f}",
+    )
+    plt.plot([0, 1], [0, 1], linestyle="--")
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+    plt.title(f"ROC Curve - {new_version}")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(
+        results_dir / "roc_curve.png",
+        dpi=300,
+    )
+    plt.close()
+
+    print("\nSaving reliability diagram...")
+
+    reliability_probabilities = {
+        "Uncalibrated": best_model.predict_proba(X_test)[:, 1]
+    }
+
+    if selected_method != "uncalibrated":
+        reliability_probabilities["Selected calibrated"] = (
+            selected_model.predict_proba(X_test)[:, 1]
+        )
+
+    plot_reliability_diagram(
+        y_test,
+        reliability_probabilities,
+        results_dir / "reliability_diagram.png"
+    )
+
+    print("\nUpdating active model configuration...")
+
+    new_active_config = {
+        "active_version": new_version,
+        "model_path": (
+            f"versions/credo_model_{new_version}.pkl"
+        ),
+        "metadata_path": f"metadata/{new_version}.json",
+    }
+
+    temporary_config_path = (
+        MODELS_DIR / "active_model.tmp.json"
+    )
+
+    with open(
+        temporary_config_path,
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(new_active_config, file, indent=4)
+
+    temporary_config_path.replace(ACTIVE_CONFIG_PATH)
+
+    print("\nTraining completed successfully.")
+    print(f"New model version: {new_version}")
+    print(f"Model saved: {version_model_path}")
+    print(f"Metadata saved: {version_metadata_path}")
+    print(f"Active configuration: {ACTIVE_CONFIG_PATH}")
 
 
-cm = confusion_matrix(
-    y_test,
-    predictions,
-    labels=[0, 1]
-)
-
-print("\nConfusion Matrix:")
-print(cm)
-
-ConfusionMatrixDisplay(
-    confusion_matrix=cm,
-    display_labels=[0, 1]
-).plot()
-
-plt.title("CREDO Synthetic Outcome - Confusion Matrix")
-plt.tight_layout()
-
-plt.savefig(
-    os.path.join(RESULTS_DIR, "confusion_matrix.png"),
-    dpi=300
-)
-
-plt.close()
-
-
-roc_auc = roc_auc_score(y_test, probabilities)
-
-print("\nROC-AUC Score:", round(roc_auc, 4))
-
-fpr, tpr, roc_thresholds = roc_curve(
-    y_test,
-    probabilities
-)
-
-plt.figure()
-
-plt.plot(
-    fpr,
-    tpr,
-    label=f"Random Forest (AUC = {roc_auc:.3f})"
-)
-
-plt.plot(
-    [0, 1],
-    [0, 1],
-    linestyle="--",
-    label="Random baseline"
-)
-
-plt.xlabel("False Positive Rate")
-plt.ylabel("True Positive Rate")
-plt.title("CREDO Synthetic Outcome - ROC Curve")
-plt.legend()
-plt.tight_layout()
-
-plt.savefig(
-    os.path.join(RESULTS_DIR, "roc_curve.png"),
-    dpi=300
-)
-
-plt.close()
-
-
-model_path = os.path.join(
-    MODEL_DIR, "credo_model.pkl"
-)
-
-joblib.dump(
-    {
-        "model": model,
-        "threshold": best_threshold,
-        "model_features": model_features,
-        "label_source": "synthetic"
-    },
-    model_path
-)
-
-print("\nModel and threshold saved:", model_path)
-
-print(
-    "Confusion matrix saved:",
-    os.path.join(RESULTS_DIR, "confusion_matrix.png")
-)
-
-print(
-    "ROC curve saved:",
-    os.path.join(RESULTS_DIR, "roc_curve.png")
-)
-
-print("\nTraining and evaluation complete.")
-
+if __name__ == "__main__":
+    main()
