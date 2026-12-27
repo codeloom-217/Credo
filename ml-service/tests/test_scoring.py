@@ -29,7 +29,11 @@ def test_score_prediction():
 
     result = model.predict_score(features)
 
-    assert 1 <= result.iloc[0]["credo_score"] <= 100
+    probability = result.iloc[0]["predicted_probability"]
+    expected_score = round(300 + probability * 600)
+
+    assert result.iloc[0]["credo_score"] == expected_score
+    assert 300 <= result.iloc[0]["credo_score"] <= 900
 
     assert result.iloc[0]["risk_band"] in [
         "Low",
@@ -39,7 +43,38 @@ def test_score_prediction():
 
     assert result.iloc[0]["predicted_outcome"] in [0, 1]
 
-    assert 0 <= result.iloc[0]["predicted_probability"] <= 1
+    assert 0 <= probability <= 1
+
+
+@pytest.mark.parametrize(
+    "score, expected_band",
+    [
+        (300, "High"),
+        (545, "High"),
+        (546, "Moderate"),
+        (725, "Moderate"),
+        (726, "Low"),
+        (900, "Low"),
+    ]
+)
+def test_risk_band_boundaries(score, expected_band):
+    assert CredoScoringModel._risk_band(score) == expected_band
+
+
+@pytest.mark.parametrize(
+    "probability, expected_score",
+    [
+        (0.0, 300),
+        (0.25, 450),
+        (0.50, 600),
+        (0.75, 750),
+        (1.0, 900),
+    ]
+)
+def test_probability_to_score_conversion(probability, expected_score):
+    score = round(300 + probability * 600)
+
+    assert score == expected_score
 
 
 def test_empty_features():
@@ -80,5 +115,8 @@ def test_non_finite_features():
 
     features = pd.DataFrame([customer_features])
 
-    with pytest.raises(ValueError, match="missing, non-numeric, or infinite"):
+    with pytest.raises(
+        ValueError,
+        match="missing, non-numeric, or infinite"
+    ):
         model.predict_score(features)
