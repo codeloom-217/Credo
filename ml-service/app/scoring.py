@@ -1,3 +1,4 @@
+
 import json
 import os
 import joblib
@@ -6,7 +7,7 @@ import pandas as pd
 
 
 class CredoScoringModel:
-    
+
     def __init__(self):
         models_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -55,6 +56,7 @@ class CredoScoringModel:
         self.threshold = float(saved_data["threshold"])
         self.model_features = saved_data["model_features"]
         self.model_version = active_config["active_version"]
+
         metadata_path = os.path.join(
             models_dir,
             active_config["metadata_path"]
@@ -69,9 +71,9 @@ class CredoScoringModel:
             self.metadata = json.load(file)
 
         if self.metadata["model_version"] != self.model_version:
-            raise ValueError("Active model version does not match metadata.")
-
-                      
+            raise ValueError(
+                "Active model version does not match metadata."
+            )
 
         if not hasattr(self.model, "predict_proba"):
             raise TypeError(
@@ -120,14 +122,25 @@ class CredoScoringModel:
             )
 
         probabilities = self.model.predict_proba(X)
+
         positive_class_index = class_labels.index(1)
         probabilities = probabilities[:, positive_class_index]
+
+        if not np.isfinite(probabilities).all():
+            raise ValueError(
+                "Model produced invalid prediction probabilities."
+            )
+
+        if ((probabilities < 0) | (probabilities > 1)).any():
+            raise ValueError(
+                "Model probabilities must be between 0 and 1."
+            )
 
         result = features.copy()
 
         result["credo_score"] = (
-            probabilities * 100
-        ).round().astype(int).clip(1, 100)
+            300 + (probabilities * 600)
+        ).round().astype(int).clip(300, 900)
 
         result["risk_band"] = result["credo_score"].apply(
             self._risk_band
@@ -143,9 +156,9 @@ class CredoScoringModel:
 
     @staticmethod
     def _risk_band(score):
-        if score >= 71:
+        if score >= 726:
             return "Low"
-        elif score >= 41:
+        elif score >= 546:
             return "Moderate"
         else:
             return "High"
