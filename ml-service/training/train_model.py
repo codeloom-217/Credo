@@ -11,6 +11,9 @@ import numpy as np
 import pandas as pd
 
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
 from sklearn.calibration import CalibratedClassifierCV, calibration_curve
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
@@ -363,6 +366,34 @@ def main():
 
     best_model = search.best_estimator_
 
+    print("\nTraining baseline models...")
+
+    baseline_models = {
+        "dummy_prior": Pipeline(
+            steps=[
+                ("imputer", SimpleImputer(strategy="median")),
+                ("model", DummyClassifier(strategy="prior")),
+            ]
+        ),
+        "logistic_regression": Pipeline(
+            steps=[
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+                (
+                    "model",
+                    LogisticRegression(
+                        max_iter=2000,
+                        random_state=RANDOM_STATE,
+                    ),
+                ),
+            ]
+        ),
+    }
+
+    for model_name, baseline_model in baseline_models.items():
+        print(f"Training {model_name}...")
+        baseline_model.fit(X_train, y_train)
+
     print("\nBest parameters:")
     print(search.best_params_)
 
@@ -428,6 +459,38 @@ def main():
     else:
         selected_model = calibrated_models[selected_method]
 
+    print("\nComparing baseline models on validation data...")
+
+    validation_model_comparison = {
+        "dummy_prior": evaluate_model(
+            baseline_models["dummy_prior"],
+            X_validation,
+            y_validation,
+            THRESHOLD,
+        ),
+        "logistic_regression": evaluate_model(
+            baseline_models["logistic_regression"],
+            X_validation,
+            y_validation,
+            THRESHOLD,
+        ),
+        "random_forest_uncalibrated": evaluate_model(
+            best_model,
+            X_validation,
+            y_validation,
+            THRESHOLD,
+        ),
+        "random_forest_selected": evaluate_model(
+            selected_model,
+            X_validation,
+            y_validation,
+            THRESHOLD,
+        ),
+    }
+
+    print("\nValidation baseline comparison:")
+    print(json.dumps(validation_model_comparison, indent=4))
+
     print(f"\nSelected calibration method: {selected_method}")
 
     print("\nEvaluating selected model on training data...")
@@ -465,6 +528,31 @@ def main():
 
     if selected_method != "uncalibrated":
         test_comparison["selected_calibrated"] = test_metrics
+
+    test_model_comparison = {
+        "dummy_prior": evaluate_model(
+            baseline_models["dummy_prior"],
+            X_test,
+            y_test,
+            THRESHOLD,
+        ),
+        "logistic_regression": evaluate_model(
+            baseline_models["logistic_regression"],
+            X_test,
+            y_test,
+            THRESHOLD,
+        ),
+        "random_forest_uncalibrated": uncalibrated_test_metrics,
+        "random_forest_selected": test_metrics,
+    }
+
+    baseline_comparison = {
+        "validation": validation_model_comparison,
+        "test": test_model_comparison,
+    }
+
+    print("\nFinal test baseline comparison:")
+    print(json.dumps(test_model_comparison, indent=4))
 
     print("\nTraining metrics:")
     print(json.dumps(train_metrics, indent=4))
@@ -539,12 +627,12 @@ def main():
     results_dir.mkdir(parents=True, exist_ok=True)
 
     model_artifact = {
-    "model": selected_model,
-    "threshold": THRESHOLD,
-    "model_features": MODEL_FEATURES,
-    "label_source": "synthetic",
-    "calibration_method": selected_method
-}
+        "model": selected_model,
+        "threshold": THRESHOLD,
+        "model_features": MODEL_FEATURES,
+        "label_source": "synthetic",
+        "calibration_method": selected_method,
+    }
 
     print("\nSaving versioned model...")
 
@@ -579,20 +667,21 @@ def main():
             "validation": validation_metrics,
             "test": test_metrics,
         },
+        "baseline_comparison": baseline_comparison,
         "calibration": {
-    "selected_method": selected_method,
-    "methods_evaluated": [
-        "uncalibrated",
-        "sigmoid",
-        "isotonic"
-    ],
-    "selection_metric": "validation_brier_score",
-    "validation_comparison": validation_comparison,
-    "test_comparison": test_comparison,
-    "fitting_strategy": (
-        "Five-fold cross-validation using training data only."
-    )
-},
+            "selected_method": selected_method,
+            "methods_evaluated": [
+                "uncalibrated",
+                "sigmoid",
+                "isotonic",
+            ],
+            "selection_metric": "validation_brier_score",
+            "validation_comparison": validation_comparison,
+            "test_comparison": test_comparison,
+            "fitting_strategy": (
+                "Five-fold cross-validation using training data only."
+            ),
+        },
         "limitations": [
             "Training labels are synthetic proxy labels.",
             "Metrics do not measure actual loan repayment or default prediction.",
