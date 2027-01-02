@@ -35,7 +35,15 @@ def health():
     }
 
 
-@app.post("/score")
+@app.post(
+    "/score",
+    summary="Generate alternative credit scores",
+    description=(
+        "Generates CREDO scores ranging from 300 to 900, "
+        "along with risk bands, predicted outcomes, "
+        "momentum indicators and financial assessments."
+    )
+)
 def score(request: ScoreRequest):
     try:
         transaction_data = pd.DataFrame(
@@ -51,7 +59,36 @@ def score(request: ScoreRequest):
                 detail="At least one transaction is required."
             )
 
-        features = extract_features(transaction_data)
+        income_evidence_data = pd.DataFrame(
+            [
+                evidence.model_dump()
+                for evidence in request.income_evidence
+            ]
+        )
+
+        if not income_evidence_data.empty:
+            transaction_customer_ids = set(
+                transaction_data["customer_id"]
+            )
+
+            evidence_customer_ids = set(
+                income_evidence_data["customer_id"]
+            )
+
+            unknown_customers = (
+                evidence_customer_ids - transaction_customer_ids
+            )
+
+            if unknown_customers:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Income evidence contains customers without transaction data."
+                )
+
+        features = extract_features(
+            transaction_data,
+            income_evidence_data
+        )
 
         if features.empty:
             raise HTTPException(
